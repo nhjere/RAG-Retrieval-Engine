@@ -53,7 +53,7 @@ func MapReduceTimed(idx *index.IVF, queries *dataset.Vectors, k, nprobe, threads
 				probes[q] = idx.Probe(queries.Row(q), nprobe)
 			}
 
-			// r1: every thread waits until all goRoutine's have probed their queries
+			// barrier 1: every thread waits until all goRoutine's have probed their queries
 			bar.Wait()
 			mapStart := time.Now()
 
@@ -79,7 +79,7 @@ func MapReduceTimed(idx *index.IVF, queries *dataset.Vectors, k, nprobe, threads
 			}
 			mapTime[t] = time.Since(mapStart)
 
-			// r2: every thread waits until all goRoutine's have scanned theur queries
+			// barrier 2: every thread waits until all goRoutine's have scanned theur queries
 			bar.Wait()
 
 			// reduce: merge every thread's results for my queries
@@ -103,7 +103,7 @@ func MapReduceTimed(idx *index.IVF, queries *dataset.Vectors, k, nprobe, threads
 
 }
 
-// returns the range [start, end) of part i when n items are divided into parts pieces
+// returns the range [start, end) of divided clusters
 func split(num, parts, i int) (start, end int) {
 	size := num / parts
 	start = i * size

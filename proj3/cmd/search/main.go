@@ -21,6 +21,7 @@ modes:
   brute      exact search over every passage; saves DIR/groundtruth.bin (run once per dataset)
   seq        IVF search on one thread; prints recall if groundtruth.bin exists
   mapreduce  IVF search with -threads goroutines (map-reduce with barriers)
+  steal      IVF search with -threads goroutines (work stealing with lock-free deques)
 
 options:
 `
@@ -29,7 +30,7 @@ func main() {
 
 	// read command line flags
 	dataDir := flag.String("data", "data/small", "dataset folder")
-	mode := flag.String("mode", "seq", "brute, seq, or mapreduce")
+	mode := flag.String("mode", "seq", "brute, seq, mapreduce, or steal")
 	k := flag.Int("k", 10, "results per query")
 	nq := flag.Int("nq", 0, "number of queries to run (0 = all)")
 	nlist := flag.Int("nlist", 0, "number of clusters (0 = sqrt of passage count)")
@@ -40,7 +41,7 @@ func main() {
 	seed := flag.Int64("seed", 42, "random seed for k-means")
 	show := flag.Int("show", 0, "queries to print results for")
 	stats := flag.Bool("stats", false, "print cluster size stats")
-	timing := flag.Bool("timing", false, "print per-thread map time (mapreduce)")
+	timing := flag.Bool("timing", false, "print per-thread work time (mapreduce, steal)")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		flag.PrintDefaults()
@@ -48,7 +49,7 @@ func main() {
 	flag.Parse()
 
 	// reject a bad mode before spending time loading data
-	if *mode != "brute" && *mode != "seq" && *mode != "mapreduce" {
+	if *mode != "brute" && *mode != "seq" && *mode != "mapreduce" && *mode != "steal" {
 		fmt.Fprintf(os.Stderr, "unknown mode %q\n\n", *mode)
 		flag.Usage()
 		os.Exit(2)
@@ -59,6 +60,7 @@ func main() {
 
 	var results [][]search.Result
 	var mapTime []time.Duration
+	var steals []int
 	switch *mode {
 	case "brute":
 		start := time.Now()
@@ -70,13 +72,15 @@ func main() {
 		}
 		fmt.Printf("saved answer key to %s\n", gtPath)
 
-	case "seq", "mapreduce":
+	case "seq", "mapreduce", "steal":
 		idx := buildIndex(passages, *nlist, *iters, *sampleSize, *seed, *stats)
 		start := time.Now()
 		if *mode == "seq" {
 			results = schedule.Sequential(idx, queries, *k, *nprobe)
-		} else {
+		} else if *mode == "mapreduce" {
 			results, mapTime = schedule.MapReduceTimed(idx, queries, *k, *nprobe, *threads)
+		} else {
+			results, mapTime, steals = schedule.WorkStealTimed(idx, queries, *k, *nprobe, *threads)
 		}
 		elapsed := time.Since(start)
 		fmt.Printf("mode=%s threads=%d queries=%d k=%d nprobe=%d\n",
@@ -85,6 +89,13 @@ func main() {
 		printRecall(gtPath, results, *k)
 		if *timing && mapTime != nil {
 			printImbalance(mapTime)
+		}
+		if *timing && steals != nil {
+			total := 0
+			for _, n := range steals {
+				total += n
+			}
+			fmt.Printf("steals: %d total %v\n", total, steals)
 		}
 	}
 
