@@ -111,9 +111,10 @@ func WorkStealTimed(idx *index.IVF, queries *dataset.Vectors, k, nprobe, threads
 
 			bar.Wait()
 
+			var busy time.Duration
+
 			// define randome generator for thread
 			rng := rand.New(rand.NewSource(int64(t) + 1))
-			workStart := time.Now()
 
 			// continue until all remaining tasks are complete
 			for remaining.Load() > 0 {
@@ -136,6 +137,9 @@ func WorkStealTimed(idx *index.IVF, queries *dataset.Vectors, k, nprobe, threads
 					continue
 				}
 
+				// start task timer
+				taskStart := time.Now()
+
 				// define chosen task's slice of the cluster
 				tk := tasks[id]
 				vecs, ids := idx.Cluster(tk.cluster)
@@ -150,11 +154,13 @@ func WorkStealTimed(idx *index.IVF, queries *dataset.Vectors, k, nprobe, threads
 					search.ScanBlock(queries.Row(q), chunkVecs, chunkIDs, idx.Dim, partial[t][q])
 				}
 
+				busy += time.Since(taskStart)
+
 				// one fewer task left for everyone
 				remaining.Add(-1)
 			}
 
-			mapTime[t] = time.Since(workStart)
+			mapTime[t] = busy
 
 			/* BARRIER 3: every task has been scanned */
 

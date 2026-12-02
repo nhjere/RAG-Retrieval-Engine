@@ -1,0 +1,12 @@
+dataset,mode,threads,seconds,recall,max_avg,steals
+small,seq,1,9.8937,0.9258,0.000,0
+small,mapreduce,2,5.4952,0.9258,1.032,0
+small,mapreduce,4,2.8353,0.9258,1.059,0
+small,mapreduce,6,2.1220,0.9258,1.058,0
+small,mapreduce,8,1.9003,0.9258,1.177,0
+small,mapreduce,12,1.7263,0.9258,1.278,0
+small,steal,2,5.3644,0.9258,1.002,11
+small,steal,4,2.6961,0.9258,1.007,15
+small,steal,6,2.1243,0.9258,1.022,21
+small,steal,8,1.7369,0.9258,1.036,14
+small,steal,12,1.5311,0.9258,1.044,22

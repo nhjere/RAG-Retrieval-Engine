@@ -1,0 +1,10 @@
+# Python packages for the helper scripts (the Go program needs none of these).
+# Install:  python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+
+# benchmark/plot.py: speedup graphs
+matplotlib>=3.7
+
+# scripts/embed.py: download BEIR Quora and embed it (only needed to regenerate data/)
+numpy>=1.24
+sentence-transformers>=2.2
+huggingface_hub>=0.20

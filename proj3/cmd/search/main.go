@@ -6,6 +6,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"proj3-redesigned/dataset"
@@ -22,6 +24,8 @@ modes:
   seq        IVF search on one thread; prints recall if groundtruth.bin exists
   mapreduce  IVF search with -threads goroutines (map-reduce with barriers)
   steal      IVF search with -threads goroutines (work stealing with lock-free deques)
+  bench      build the index once, then time seq and both parallel modes at every
+             -threadlist count, -repeat times each (best kept); writes CSV to -out
 
 options:
 `
@@ -30,7 +34,7 @@ func main() {
 
 	// read command line flags
 	dataDir := flag.String("data", "data/small", "dataset folder")
-	mode := flag.String("mode", "seq", "brute, seq, mapreduce, or steal")
+	mode := flag.String("mode", "seq", "brute, seq, mapreduce, steal, or bench")
 	k := flag.Int("k", 10, "results per query")
 	nq := flag.Int("nq", 0, "number of queries to run (0 = all)")
 	nlist := flag.Int("nlist", 0, "number of clusters (0 = sqrt of passage count)")
@@ -41,6 +45,9 @@ func main() {
 	seed := flag.Int64("seed", 42, "random seed for k-means")
 	show := flag.Int("show", 0, "queries to print results for")
 	stats := flag.Bool("stats", false, "print cluster size stats")
+	threadList := flag.String("threadlist", "2,4,6,8,12", "bench: thread counts to run")
+	repeat := flag.Int("repeat", 5, "bench: runs per setting (best time kept)")
+	out := flag.String("out", "", "bench: CSV file to write (default: print only)")
 	timing := flag.Bool("timing", false, "print per-thread work time (mapreduce, steal)")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
@@ -49,7 +56,7 @@ func main() {
 	flag.Parse()
 
 	// reject a bad mode before spending time loading data
-	if *mode != "brute" && *mode != "seq" && *mode != "mapreduce" && *mode != "steal" {
+	if *mode != "brute" && *mode != "seq" && *mode != "mapreduce" && *mode != "steal" && *mode != "bench" {
 		fmt.Fprintf(os.Stderr, "unknown mode %q\n\n", *mode)
 		flag.Usage()
 		os.Exit(2)
@@ -97,6 +104,12 @@ func main() {
 			}
 			fmt.Printf("steals: %d total %v\n", total, steals)
 		}
+	}
+
+	if *mode == "bench" {
+		idx := buildIndex(passages, *nlist, *iters, *sampleSize, *seed, *stats)
+		runBench(idx, queries, gtPath, *dataDir, *k, *nprobe, *repeat, parseThreads(*threadList), *out)
+		return
 	}
 
 	if *show > 0 {
@@ -199,6 +212,127 @@ func printImbalance(mapTime []time.Duration) {
 	avg := sum / time.Duration(len(mapTime))
 	fmt.Printf("map time per thread: min %.3fs avg %.3fs max %.3fs (max/avg = %.2f)\n",
 		minT.Seconds(), avg.Seconds(), maxT.Seconds(), maxT.Seconds()/avg.Seconds())
+}
+
+// benchRow is the best of several runs of one mode at one thread count
+type benchRow struct {
+	mode    string
+	threads int
+	seconds float64
+	recall  float64
+	maxAvg  float64
+	steals  int
+}
+
+// runBench times every mode on an index built once, keeping each setting's best run
+func runBench(idx *index.IVF, queries *dataset.Vectors, gtPath, dataDir string,
+	k, nprobe, repeat int, threadList []int, outPath string) {
+
+	exact, gtErr := eval.LoadGroundTruth(gtPath)
+	if gtErr != nil || len(exact) < queries.N {
+		exact = nil
+		fmt.Println("no answer key for these queries: recall will be blank (run -mode brute first)")
+	}
+
+	type run func(threads int) ([][]search.Result, []time.Duration, []int)
+	modes := []struct {
+		name string
+		f    run
+	}{
+		{"seq", func(int) ([][]search.Result, []time.Duration, []int) {
+			return schedule.Sequential(idx, queries, k, nprobe), nil, nil
+		}},
+		{"mapreduce", func(t int) ([][]search.Result, []time.Duration, []int) {
+			r, m := schedule.MapReduceTimed(idx, queries, k, nprobe, t)
+			return r, m, nil
+		}},
+		{"steal", func(t int) ([][]search.Result, []time.Duration, []int) {
+			return schedule.WorkStealTimed(idx, queries, k, nprobe, t)
+		}},
+	}
+
+	var rows []benchRow
+	for _, m := range modes {
+		counts := threadList
+		if m.name == "seq" {
+			counts = []int{1}
+		}
+		for _, threads := range counts {
+			best := benchRow{mode: m.name, threads: threads, seconds: math.Inf(1), recall: -1}
+			for i := 0; i < repeat; i++ {
+				start := time.Now()
+				results, mapTime, steals := m.f(threads)
+				secs := time.Since(start).Seconds()
+				if secs < best.seconds {
+					best.seconds = secs
+					best.maxAvg = maxOverAvg(mapTime)
+					best.steals = 0
+					for _, n := range steals {
+						best.steals += n
+					}
+					if exact != nil {
+						best.recall = eval.Recall(results, exact, k)
+					}
+				}
+			}
+			rows = append(rows, best)
+			fmt.Printf("%-9s threads=%-2d best=%.3fs max/avg=%.2f steals=%d\n",
+				best.mode, best.threads, best.seconds, best.maxAvg, best.steals)
+		}
+	}
+
+	if outPath == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		fail(err)
+	}
+	f, err := os.Create(outPath)
+	if err != nil {
+		fail(err)
+	}
+	defer f.Close()
+	fmt.Fprintln(f, "dataset,mode,threads,seconds,recall,max_avg,steals")
+	for _, r := range rows {
+		recall := ""
+		if r.recall >= 0 {
+			recall = fmt.Sprintf("%.4f", r.recall)
+		}
+		fmt.Fprintf(f, "%s,%s,%d,%.4f,%s,%.3f,%d\n",
+			filepath.Base(dataDir), r.mode, r.threads, r.seconds, recall, r.maxAvg, r.steals)
+	}
+	fmt.Printf("wrote %s\n", outPath)
+}
+
+// maxOverAvg is the slowest thread's work time divided by the average (0 if not timed)
+func maxOverAvg(times []time.Duration) float64 {
+	if len(times) == 0 {
+		return 0
+	}
+	var maxT, sum time.Duration
+	for _, d := range times {
+		if d > maxT {
+			maxT = d
+		}
+		sum += d
+	}
+	if sum == 0 {
+		return 0
+	}
+	return maxT.Seconds() / (sum.Seconds() / float64(len(times)))
+}
+
+// parseThreads turns "2,4,8" into []int{2, 4, 8}
+func parseThreads(s string) []int {
+	var counts []int
+	for _, part := range strings.Split(s, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n < 1 {
+			fail(fmt.Errorf("bad -threadlist value %q", part))
+		}
+		counts = append(counts, n)
+	}
+	return counts
 }
 
 // threadCount reports how many goroutines a mode actually uses
